@@ -1455,8 +1455,10 @@ static av_cold int nvenc_setup_hevc_config(AVCodecContext *avctx)
     }
 
 #ifdef NVENC_HAVE_MVHEVC
-    if (ctx->multiview && avctx->profile != AV_PROFILE_HEVC_MULTIVIEW_MAIN) {
-        av_log(avctx, AV_LOG_ERROR, "Multiview encoding only works for Main profile content.\n");
+    if (ctx->multiview &&
+        avctx->profile != AV_PROFILE_HEVC_MULTIVIEW_MAIN &&
+        avctx->profile != AV_PROFILE_HEVC_MAIN_10) {
+        av_log(avctx, AV_LOG_ERROR, "Multiview encoding only works for Main or Main10 profile content.\n");
         return AVERROR(EINVAL);
     }
 #endif
