@@ -11003,6 +11003,19 @@ static int get_eia608_packet(AVIOContext *pb, AVPacket *pkt, int src_size)
     return ret;
 }
 
+static void mov_advance_tts(MOVStreamContext *sc)
+{
+    if (sc->tts_data && sc->tts_index < sc->tts_count) {
+        /* update tts context */
+        sc->tts_sample++;
+        if (sc->tts_index < sc->tts_count &&
+            sc->tts_data[sc->tts_index].count == sc->tts_sample) {
+            sc->tts_index++;
+            sc->tts_sample = 0;
+        }
+    }
+}
+
 static int mov_finalize_packet(AVFormatContext *s, AVStream *st, AVIndexEntry *sample,
                                 int64_t current_index, AVPacket *pkt)
 {
@@ -11027,15 +11040,7 @@ static int mov_finalize_packet(AVFormatContext *s, AVStream *st, AVIndexEntry *s
         pkt->pts = pkt->dts;
     }
 
-    if (sc->tts_data && sc->tts_index < sc->tts_count) {
-        /* update tts context */
-        sc->tts_sample++;
-        if (sc->tts_index < sc->tts_count &&
-            sc->tts_data[sc->tts_index].count == sc->tts_sample) {
-            sc->tts_index++;
-            sc->tts_sample = 0;
-        }
-    }
+    mov_advance_tts(sc);
 
     if (sc->sdtp_data && sc->current_sample <= sc->sdtp_count) {
         uint8_t sample_flags = sc->sdtp_data[sc->current_sample - 1];
@@ -11145,6 +11150,7 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
         }
 
         if (st->discard == AVDISCARD_NONKEY && !(sample->flags & AVINDEX_KEYFRAME)) {
+            mov_advance_tts(sc);
             av_log(mov->fc, AV_LOG_DEBUG, "Nonkey frame from stream %d discarded due to AVDISCARD_NONKEY\n", sc->ffindex);
             goto retry;
         }
