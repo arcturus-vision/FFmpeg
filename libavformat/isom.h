@@ -253,6 +253,7 @@ typedef struct MOVStreamContext {
     int64_t duration_for_fps;
 
     /** extradata array (and size) for multiple stsd */
+    AVBufferRef *pending_lhvc;
     uint8_t **extradata;
     int *extradata_size;
     int last_stsd_index;

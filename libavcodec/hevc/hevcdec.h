@@ -565,6 +565,8 @@ typedef struct HEVCContext {
     int apply_defdispwin;
 
     // multi-layer AVOptions
+    int external_base_layer;
+    const AVBufferRef *external_base_pixels;
     int         *view_ids;
     unsigned  nb_view_ids;
 
