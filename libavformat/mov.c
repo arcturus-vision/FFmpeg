@@ -89,6 +89,7 @@ typedef struct MOVParseTableEntry {
 } MOVParseTableEntry;
 
 static int mov_read_default(MOVContext *c, AVIOContext *pb, MOVAtom atom);
+static int mov_merge_lhvc(AVStream *st, const AVBufferRef *lhvc);
 static int mov_read_mfra(MOVContext *c, AVIOContext *f);
 static void mov_free_stream_context(AVFormatContext *s, AVStream *st);
 
@@ -3452,6 +3453,13 @@ int ff_mov_read_stsd_entries(MOVContext *c, AVIOContext *pb, int entries)
                 return ret;
         } else if (a.size > 0)
             avio_skip(pb, a.size);
+
+        if (sc->pending_lhvc) {
+            ret = mov_merge_lhvc(st, sc->pending_lhvc);
+            av_buffer_unref(&sc->pending_lhvc);
+            if (ret < 0)
+                return ret;
+        }
 
         ret = mov_finalize_stsd_entry(c, st);
         if (ret < 0)
@@ -9169,55 +9177,54 @@ static int mov_read_hvce(MOVContext *c, AVIOContext *pb, MOVAtom atom)
     return 0;
 }
 
+static int mov_merge_lhvc(AVStream *st, const AVBufferRef *lhvc)
+{
+    AVCodecParameters *par = st->codecpar;
+    const size_t array_size = lhvc->size - 6;
+    if (par->extradata_size < 23 ||
+        par->extradata_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE ||
+        lhvc->data[5] > 255 - par->extradata[22] ||
+        array_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - par->extradata_size)
+        return AVERROR_INVALIDDATA;
+
+    uint8_t *data = av_realloc(par->extradata,
+        par->extradata_size + array_size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!data)
+        return AVERROR(ENOMEM);
+    memcpy(data + par->extradata_size, lhvc->data + 6, array_size);
+    par->extradata_size += array_size;
+    memset(data + par->extradata_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    data[22] += lhvc->data[5];
+    par->extradata = data;
+    st->disposition |= AV_DISPOSITION_MULTILAYER;
+    return 0;
+}
+
 static int mov_read_lhvc(MOVContext *c, AVIOContext *pb, MOVAtom atom)
 {
-    AVStream *st;
-    uint8_t *buf;
-    int ret, old_size, num_arrays;
+    AVStream *st = get_curr_st(c);
+    AVBufferRef *lhvc;
+    int ret;
 
-    if (c->fc->nb_streams < 1)
+    if (!st)
         return 0;
-    st = c->fc->streams[c->fc->nb_streams-1];
-
-    if (!st->codecpar->extradata_size)
-        // TODO: handle lhvC when present before hvcC
-        return 0;
-
-    if (atom.size < 6 || st->codecpar->extradata_size < 23 ||
-        atom.size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+    MOVStreamContext *sc = st->priv_data;
+    if (atom.size < 6 || atom.size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE || sc->pending_lhvc)
         return AVERROR_INVALIDDATA;
-    }
-
-    buf = av_malloc(atom.size + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!buf)
+    lhvc = av_buffer_alloc(atom.size);
+    if (!lhvc)
         return AVERROR(ENOMEM);
-    memset(buf + atom.size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-
-    ret = ffio_read_size(pb, buf, atom.size);
-    if (ret < 0) {
-        av_free(buf);
-        av_log(c->fc, AV_LOG_WARNING, "lhvC atom truncated\n");
-        return 0;
+    ret = ffio_read_size(pb, lhvc->data, atom.size);
+    if (ret >= 0) {
+        if (!st->codecpar->extradata_size) {
+            // Apple files can place lhvC ahead of hvcC in the sample entry.
+            sc->pending_lhvc = lhvc;
+            return 0;
+        }
+        ret = mov_merge_lhvc(st, lhvc);
     }
-
-    num_arrays = buf[5];
-    old_size = st->codecpar->extradata_size;
-    atom.size -= 8 /* account for mov_realloc_extradata offsetting */
-               + 6 /* lhvC bytes before the arrays*/;
-
-    ret = mov_realloc_extradata(st->codecpar, atom);
-    if (ret < 0) {
-        av_free(buf);
-        return ret;
-    }
-
-    st->codecpar->extradata[22] += num_arrays;
-    memcpy(st->codecpar->extradata + old_size, buf + 6, atom.size + 8);
-
-    st->disposition |= AV_DISPOSITION_MULTILAYER;
-
-    av_free(buf);
-    return 0;
+    av_buffer_unref(&lhvc);
+    return ret;
 }
 
 static int mov_read_kind(MOVContext *c, AVIOContext *pb, MOVAtom atom)
@@ -10900,6 +10907,7 @@ static void mov_free_stream_context(AVFormatContext *s, AVStream *st)
             av_free(sc->extradata[i]);
     av_freep(&sc->extradata);
     av_freep(&sc->extradata_size);
+    av_buffer_unref(&sc->pending_lhvc);
 
     mov_free_encryption_index(&sc->cenc.encryption_index);
     av_encryption_info_free(sc->cenc.default_encrypted_sample);

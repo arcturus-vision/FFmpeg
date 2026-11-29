@@ -30,6 +30,7 @@
 #include "libavutil/common.h"
 #include "libavutil/container_fifo.h"
 #include "libavutil/film_grain_params.h"
+#include "libavutil/imgutils.h"
 #include "libavutil/internal.h"
 #include "libavutil/md5.h"
 #include "libavutil/mem.h"
@@ -523,6 +524,15 @@ static int setup_multilayer(HEVCContext *s, const HEVCVPS *vps)
 
     s->layers_active_output = 1;
     s->layers_active_decode = 1;
+
+    if (s->external_base_layer) {
+        if (vps->nb_layers != 2 ||
+            !(vps->scalability_mask_flag & HEVC_SCALABILITY_MULTIVIEW))
+            return AVERROR_INVALIDDATA;
+        s->layers_active_decode = 3;
+        s->layers_active_output = 2;
+        return 0;
+    }
 
     if (ff_hevc_is_alpha_video(s)) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(s->avctx->pix_fmt);
@@ -3204,6 +3214,12 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
                    "Error constructing the reference lists for the current slice.\n");
             return ret;
         }
+        if (s->external_base_layer && s->sh.slice_temporal_mvp_enabled_flag &&
+            s->collocated_ref && s->collocated_ref == s->layers[0].cur_frame) {
+            av_log(s->avctx, AV_LOG_ERROR,
+                   "Second view requires base-layer motion vectors\n");
+            return AVERROR_PATCHWELCOME;
+        }
     }
 
     s->slice_initialized = 1;
@@ -3545,7 +3561,8 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
                               s->sei.common.itut_t35.aom_film_grain.enable) &&
         !(s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN) &&
         !ff_decode_skip_all_pixels(s->avctx) &&
-        !s->avctx->hwaccel;
+        !s->avctx->hwaccel &&
+        !(s->external_base_layer && l == &s->layers[0]);
 
     ret = set_side_data(s);
     if (ret < 0)
@@ -3727,6 +3744,27 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
     return 0;
 }
 
+static int import_base_layer(HEVCContext *s)
+{
+    AVFrame *frame = s->cur_frame->f;
+    const AVBufferRef *pixels = s->external_base_pixels;
+    uint8_t *data[4];
+    int linesize[4];
+    int size = av_image_get_buffer_size(frame->format, frame->width, frame->height, 1);
+
+    if (s->avctx->hwaccel || size < 0 || !pixels || pixels->size != size) {
+        av_log(s->avctx, AV_LOG_ERROR, "Missing or incompatible decoded base picture\n");
+        return AVERROR_INVALIDDATA;
+    }
+    size = av_image_fill_arrays(data, linesize, pixels->data, frame->format,
+                                frame->width, frame->height, 1);
+    if (size < 0)
+        return size;
+    av_image_copy(frame->data, frame->linesize, (const uint8_t **)data, linesize,
+                  frame->format, frame->width, frame->height);
+    return 0;
+}
+
 static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
 {
     const int layer_idx = s->vps ? s->vps->layer_idx[s->nuh_layer_id] : 0;
@@ -3794,6 +3832,13 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
                "Non-matching NAL types of the VCL NALUs: %d %d\n",
                s->first_nal_type, s->nal_unit_type);
         return AVERROR_INVALIDDATA;
+    }
+
+    // Keep the base picture's headers and DPB state, but do not decode any
+    // base slice data. Inter-layer prediction uses the imported pixels.
+    if (s->external_base_layer && layer_idx == 0) {
+        s->slice_initialized = 1;
+        return s->sh.first_slice_in_pic_flag ? import_base_layer(s) : 0;
     }
 
     ret = decode_slice_data(s, l, &s->pkt.nals[nal_idx], gb);
@@ -4144,7 +4189,9 @@ static int hevc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                    old, s->dovi_ctx.cfg.dv_profile);
     }
 
-    ret    = decode_nal_units(s, avpkt->data, avpkt->size);
+    s->external_base_pixels = s->external_base_layer ? avpkt->opaque_ref : NULL;
+    ret = decode_nal_units(s, avpkt->data, avpkt->size);
+    s->external_base_pixels = NULL;
     if (ret < 0)
         return ret;
 
@@ -4428,6 +4475,9 @@ static av_cold int hevc_decode_init(AVCodecContext *avctx)
     HEVCContext *s = avctx->priv_data;
     int ret;
 
+    if (s->external_base_layer && (avctx->active_thread_type & FF_THREAD_FRAME))
+        return AVERROR(EINVAL);
+
     ret = hevc_init_context(avctx);
     if (ret < 0)
         return ret;
@@ -4477,6 +4527,8 @@ static av_cold void hevc_decode_flush(AVCodecContext *avctx)
 #define PAR (AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
 
 static const AVOption options[] = {
+    { "external_base_layer", "Take decoded base-layer pixels from packet opaque_ref",
+        OFFSET(external_base_layer), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
     { "apply_defdispwin", "Apply default display window from VUI", OFFSET(apply_defdispwin),
         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
     { "strict-displaywin", "strictly apply default display window size", OFFSET(apply_defdispwin),
